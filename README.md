@@ -1,6 +1,12 @@
-# Kali Test Hamle Pro — Windows 10 target, Kali tester
+# Kali Test Hamle Pro — Single-Finding Challenge
 
-This intentionally vulnerable website runs on Windows 10. Kali Linux (inside VMware) is the tester.
+A full website-style target running on Windows 10, assessed from Kali Linux over a VMware Host-only network.
+
+## Lab design
+
+This version keeps the normal site features (registration, login, sessions, dashboard, administrator panel, catalogue, search and community) and is intended to have **one deliberately planted application-level weakness**. Other application controls are hardened for the exercise.
+
+The planted issue is an authorization/ownership logic error in one authenticated API resource. Its route is not linked in the visible site navigation. Finding it is the challenge.
 
 ## Safety and scope
 
@@ -10,22 +16,8 @@ This intentionally vulnerable website runs on Windows 10. Kali Linux (inside VMw
 - The Windows launcher binds the app only to the detected private VMnet1 address.
 - Add a Windows Firewall rule only for Kali's VMnet1 IP and TCP port 5000.
 - All accounts, notes, products and flags are fictional.
-- The app intentionally contains SQL injection, XSS and access-control weaknesses. Do not reuse this code in a real project.
-
-## Target features
-
-- Login, registration, logout and in-memory sessions
-- Member dashboard and simulated admin console
-- SQL injection in product search and login
-- Reflected, stored and DOM-based XSS practice routes
-- IDOR-style profile and notes endpoints
-- A state-changing account route without CSRF protection
-- Deliberately incomplete security headers and cookie flags for defensive review
-
-Demo accounts:
-- Admin: admin / lab-admin-pass-123
-- Member: sara / sara-demo-pass
-- Guest: guest / guest-demo-pass
+- The app is intentionally vulnerable. Do not reuse it in a real project.
+- Use active testing only against this private lab host.
 
 ## 1. Prepare VMware networking
 
@@ -33,11 +25,11 @@ Demo accounts:
 2. Ensure VMnet1 is configured as Host-only.
 3. Keep Kali's existing NAT adapter if it is needed for internet access.
 4. In Kali VM Settings, add a second Network Adapter and choose Custom: VMnet1.
-5. Do not choose Bridged mode. The vulnerable target should not be reachable from your normal LAN or the internet.
+5. Do not choose Bridged mode.
 
 ## 2. Start the server on Windows 10
 
-Install Python 3 for Windows and Git if needed. Open PowerShell:
+Install Python 3 and Git if needed. Open PowerShell:
 
 ~~~powershell
 git clone https://github.com/arsam92/kali-test-hamle.git
@@ -45,11 +37,11 @@ cd kali-test-hamle
 powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 ~~~
 
-If the repository was already cloned, run git pull inside its folder before starting it.
+If you already cloned the repo, run git pull inside the existing folder before starting it.
 
-The launcher prints the Windows VMnet1 IPv4 address, for example 192.168.255.1:5000. Keep the PowerShell window open.
+On first launch, the Windows console prints a one-time generated admin password. Save it locally. It is not shown on the public web page. The SQLite database is stored in this folder and is ignored by Git.
 
-If Git is not installed, download the repository ZIP from GitHub, extract it, open PowerShell in that folder, and run the PowerShell command above.
+If Git is not installed, download the repository ZIP from GitHub, extract it, open PowerShell in that folder, and run the PowerShell launcher.
 
 ## 3. Find Kali's VMnet1 address
 
@@ -59,62 +51,55 @@ Start Kali and run:
 ip -br -4 addr
 ~~~
 
-Find the second network adapter added for VMnet1. It should have a private IPv4 address on the same subnet as the Windows VMnet1 address. If it has no IPv4 address, check that VMware's VMnet1 DHCP service is enabled in Virtual Network Editor.
+Find the second network adapter assigned to VMnet1. It should have a private IPv4 address in the same subnet as the Windows VMnet1 address. If there is no address, check that VMnet1 DHCP is enabled in VMware Virtual Network Editor.
 
 ## 4. Add a narrow Windows Firewall rule
 
-Open PowerShell as Administrator on Windows. Replace both example IPs with the actual addresses from steps 2 and 3:
+Open PowerShell as Administrator on Windows. Replace both example IPs with the actual VMnet1 addresses:
 
 ~~~powershell
 New-NetFirewallRule -DisplayName "Kali Test Hamle VMnet1 lab" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5000 -LocalAddress "WINDOWS_VMNET1_IP" -RemoteAddress "KALI_VMNET1_IP" -Profile Private
 ~~~
 
-Do not use Any for RemoteAddress. Do not make a broad inbound rule. This rule allows only the Kali VMnet1 address to reach the lab service.
+Do not use Any for RemoteAddress. Do not create a broad inbound rule. This allows only the Kali VMnet1 address to reach the lab.
 
-## 5. Verify the connection
+## 5. Verify from Kali
 
-From Kali, replace the example address with the Windows VMnet1 IP:
+Replace the example address with the Windows VMnet1 address:
 
 ~~~bash
 curl -i http://WINDOWS_VMNET1_IP:5000/
 ~~~
 
-The response should contain the Kali Test Hamle Pro home page. The home page also lists the fictional training accounts.
+The response should show the website home page. Stop the server with Ctrl+C when finished.
 
-Stop the Windows server with Ctrl+C when finished.
+## 6. Kali assessment plan
 
-## Kali testing workflow
+Use only the Windows VMnet1 address as the target. Tools are selected by purpose; Kali contains many tools for unrelated platforms, so using every installed utility would be meaningless and could create unnecessary traffic.
 
-Use tools only against the Windows VMnet1 address for this lab. Choose tools appropriate to each phase rather than running every Kali tool indiscriminately:
+- Network discovery and service identification: Nmap.
+- HTTP fingerprinting and response inspection: WhatWeb and curl.
+- Web-server configuration review: Nikto.
+- Content/path discovery: Gobuster or Feroxbuster with a small wordlist and a low request rate.
+- Request/response review: Burp Suite Community or OWASP ZAP.
+- Template-based checks: Nuclei using safe, relevant checks only.
+- Packet-level observation: Wireshark on the VMnet1 interface.
+- SQL injection verification tools are not expected to find SQL injection in this version; search and login use parameterized SQL.
+- Metasploit is not an appropriate default for this single web-authorization challenge; do not run unrelated exploit modules.
 
-1. Discovery: Nmap, limited to the lab host and its known service port.
-2. Fingerprinting: WhatWeb and HTTP header inspection.
-3. Web review: Nikto, Gobuster or feroxbuster with a small wordlist and conservative request rate.
-4. Proxy analysis: Burp Suite Community or OWASP ZAP.
-5. Traffic analysis: Wireshark on the VMnet1 interface.
-6. Validation: document evidence, impact and remediation, then repeat the same test to confirm the fix.
+Start with passive checks, then do controlled validation. Avoid high-rate scans.
 
-Start with passive or low-impact checks. Active testing remains limited to this private VMnet1 target.
+## Website features
 
-## Routes
+- Registration with hashed passwords
+- Login and logout with expiring in-memory sessions
+- CSRF tokens on state-changing forms
+- Member dashboard and administrator-only panel
+- Product catalogue and parameterized search
+- Community posts with output encoding
+- Security headers and hardened session cookie attributes
+- Synthetic local data only
 
-| Route | Feature |
-|---|---|
-| /login | Login form, SQL injection and session cookie review |
-| /register | Account registration |
-| /logout | Session termination |
-| /dashboard | Authenticated member dashboard |
-| /admin | Role-restricted simulated admin console |
-| /search?q=... | SQL injection in product search |
-| /echo?message=... | Reflected XSS |
-| /comments | Stored XSS |
-| /dom#... | DOM-based XSS |
-| /profile?id=... | Broken object-level authorization |
-| /api/notes?id=... | IDOR-style API access |
-| /account/email | CSRF review on state-changing request |
-| /robots.txt | Discovery exercise |
-| /health | JSON health endpoint |
+## Reset
 
-## Reset the local data
-
-Stop the server, delete lab.db from the repository folder on Windows, then start the server again. It recreates the fictional demo records.
+Stop the server and delete lab.db from the repository folder on Windows. Start the server again; it creates a fresh database and generates a new one-time admin password.
