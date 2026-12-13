@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
-"""Kali Test Hamle Pro — intentionally vulnerable, private-lab web app."""
+"""Kali Test Hamle Pro — deliberately vulnerable, private-lab web application."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from http.cookies import SimpleCookie
 from pathlib import Path
+import hashlib
 import html
 import ipaddress
 import json
 import os
+import re
 import secrets
 import sqlite3
+import time
 
 HOST = os.environ.get("LAB_HOST", "127.0.0.1").strip()
 PORT = int(os.environ.get("LAB_PORT", "5000"))
 DB_PATH = Path(__file__).with_name("lab.db")
+SESSION_TTL = 3600
+PBKDF2_ROUNDS = 260000
 SESSIONS = {}
+LOGIN_FAILURES = {}
 
 CSS = """
 <style>
-:root{color-scheme:dark;--bg:#080d18;--panel:#111a2b;--line:#263752;--cyan:#5be3ee;--pink:#ff77b7;--muted:#a9b8cc;--green:#73e0ae}
+:root{color-scheme:dark;--bg:#080d18;--line:#263752;--cyan:#5be3ee;--pink:#ff77b7;--muted:#a9b8cc;--green:#73e0ae}
 *{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 12% 0%,#1a3152 0,transparent 35%),var(--bg);color:#edf4ff;font:15px/1.65 system-ui,Segoe UI,sans-serif}
 main{width:min(1120px,93vw);margin:34px auto 70px}.top{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
 h1{font-size:clamp(2rem,5vw,3rem);line-height:1.12;margin:12px 0;color:var(--cyan)}h2{font-size:1.45rem;margin:25px 0 12px}h3{margin:0 0 8px}
@@ -30,70 +36,132 @@ p{color:var(--muted)}a{color:var(--cyan)}.tag{display:inline-block;border:1px so
 button.primary,.btn.primary{background:var(--cyan);color:#06151a;border-color:var(--cyan);font-weight:750}
 label{display:block;margin:11px 0 5px;color:#c9d7e9}input,textarea{width:100%;padding:11px;border:1px solid #405573;background:#080f1c;color:white;border-radius:8px;font:inherit}
 form{max-width:560px}small,.muted{color:#93a5bd}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-table{width:100%;border-collapse:collapse;margin:15px 0}td,th{text-align:left;padding:9px;border-bottom:1px solid var(--line)}
-pre,code{background:#080f1c;border:1px solid #253651;border-radius:8px;padding:3px 6px;overflow-wrap:anywhere}pre{padding:14px;overflow:auto}
 .result{border:1px solid var(--line);border-radius:12px;padding:15px;margin:14px 0;background:#0c1524}.good{color:var(--green)}
 nav{display:flex;gap:14px;flex-wrap:wrap;padding:13px 0;border-bottom:1px solid var(--line)}.footer{margin-top:32px;border-top:1px solid var(--line);padding-top:16px;color:#8192aa;font-size:.88rem}
 </style>
 """
 
 def db_connect():
-    db = sqlite3.connect(DB_PATH)
+    db = sqlite3.connect(DB_PATH, timeout=5)
     db.row_factory = sqlite3.Row
     return db
 
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ROUNDS)
+    return "pbkdf2_sha256$" + str(PBKDF2_ROUNDS) + "$" + salt.hex() + "$" + digest.hex()
+
+def verify_password(password, encoded):
+    try:
+        algorithm, rounds, salt_hex, digest_hex = encoded.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                                    bytes.fromhex(salt_hex), int(rounds))
+        return secrets.compare_digest(digest.hex(), digest_hex)
+    except (ValueError, TypeError):
+        return False
+
+def migrate_legacy_db():
+    if not DB_PATH.exists():
+        return
+    try:
+        with sqlite3.connect(DB_PATH) as db:
+            cols = [row[1] for row in db.execute("PRAGMA table_info(users)").fetchall()]
+            if cols and "password_hash" not in cols:
+                # The old database contained only fictional lab accounts; recreate it
+                # so its legacy plaintext demo passwords are not retained.
+                pass
+            else:
+                return
+        DB_PATH.unlink(missing_ok=True)
+        print("[lab] Recreated older training database using hashed-password schema.")
+    except sqlite3.Error:
+        DB_PATH.unlink(missing_ok=True)
+
 def init_db():
+    migrate_legacy_db()
     with db_connect() as db:
         db.executescript("""
-        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE,
-          password TEXT NOT NULL, role TEXT NOT NULL, email TEXT DEFAULT '');
-        CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, name TEXT NOT NULL,
-          description TEXT NOT NULL, price REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL,
+        CREATE TABLE IF NOT EXISTS users(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user',
+          email TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS products(
+          id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, price REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS private_notes(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
           title TEXT NOT NULL, body TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY, username TEXT NOT NULL,
-          body TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS comments(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL,
+          body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         """)
-        columns = [row["name"] for row in db.execute("PRAGMA table_info(users)").fetchall()]
-        if "email" not in columns:
-            db.execute("ALTER TABLE users ADD COLUMN email TEXT DEFAULT ''")
         if db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
-            db.executemany("INSERT INTO users(id,username,password,role,email) VALUES(?,?,?,?,?)", [
-                (1, "admin", "lab-admin-pass-123", "admin", "admin@kth.local"),
-                (2, "sara", "sara-demo-pass", "user", "sara@kth.local"),
-                (3, "guest", "guest-demo-pass", "user", "guest@kth.local")])
+            admin_password = secrets.token_urlsafe(18) + "A9!"
+            cur = db.execute(
+                "INSERT INTO users(username,password_hash,role,email) VALUES(?,?,?,?)",
+                ("admin", hash_password(admin_password), "admin", "admin@kth.local"))
+            admin_id = cur.lastrowid
+            db.execute("INSERT INTO private_notes(owner_id,title,body) VALUES(?,?,?)",
+                       (admin_id, "Administrator memo", "FLAG{single_hidden_access_control_issue}"))
+            print("")
+            print("============================================================")
+            print("KALI TEST HAMLE PRO — ONE-TIME LAB ADMIN CREDENTIAL")
+            print("Username: admin")
+            print("Password: " + admin_password)
+            print("Save this password locally; it is not shown in the website.")
+            print("============================================================")
+            print("")
         if db.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0:
             db.executemany("INSERT INTO products VALUES(?,?,?,?)", [
                 (1, "Kali Hoodie", "A black hoodie for the lab.", 24.50),
                 (2, "Packet Mug", "A mug decorated with network symbols.", 9.99),
                 (3, "Debug Keyboard", "A compact keyboard for debugging.", 49.00),
                 (4, "Blue Team Notebook", "A notebook for security notes.", 5.50)])
-        if db.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 0:
-            db.executemany("INSERT INTO notes VALUES(?,?,?,?)", [
-                (1, 1, "Admin note", "FLAG{idor_read_admin_note} — admin-only lab note."),
-                (2, 2, "Sara's note", "Remember to review the access-control checklist."),
-                (3, 3, "Guest note", "A demo note belonging to the guest user.")])
         if db.execute("SELECT COUNT(*) FROM comments").fetchone()[0] == 0:
             db.execute("INSERT INTO comments(username,body) VALUES(?,?)",
-                       ("System", "Welcome to the intentionally vulnerable comment board."))
+                       ("System", "Welcome to the training community."))
 
 def page(title, body):
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<title>' + title + ' · Kali Test Hamle Pro</title>' + CSS +
             '</head><body><main>' + body +
-            '<div class="footer">Kali Test Hamle Pro · Windows/Kali private training range · synthetic data only</div>'
+            '<div class="footer">Kali Test Hamle Pro · Windows 10 / Kali private training range · synthetic data only</div>'
             '</main></body></html>')
 
-def card(title, description, href, label="Open"):
-    return ('<article class="card"><h3>' + title + '</h3><p>' + description +
-            '</p><a class="btn" href="' + href + '">' + label + ' →</a></article>')
+def nav(user=None):
+    links = ['<a href="/">Home</a>', '<a href="/products">Products</a>',
+             '<a href="/search">Search</a>', '<a href="/community">Community</a>']
+    if user:
+        links += ['<a href="/dashboard">Dashboard</a>', '<a href="/profile">My profile</a>']
+        if user["role"] == "admin":
+            links.append('<a href="/admin">Admin console</a>')
+        links.append('<form method="post" action="/logout" style="display:inline">'
+                     '<input type="hidden" name="csrf" value="' + html.escape(user["_csrf"], quote=True) +
+                     '"><button>Logout</button></form>')
+    else:
+        links += ['<a href="/login">Login</a>', '<a href="/register">Register</a>']
+    return '<nav>' + ' '.join(links) + '</nav>'
 
 class LabHandler(BaseHTTPRequestHandler):
-    server_version = "KTH-Pro-Lab/2.0"
+    server_version = "KTH-Training-Range"
+    sys_version = ""
+
+    def version_string(self):
+        return "KTH-Training-Range"
 
     def log_message(self, fmt, *args):
         print("[KTH] " + (fmt % args))
+
+    def security_headers(self):
+        return [
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"),
+            ("X-Frame-Options", "DENY"),
+            ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+            ("Content-Security-Policy", "default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"),
+        ]
 
     def send_body(self, body, status=200, content_type="text/html; charset=utf-8", extra_headers=None):
         data = body.encode("utf-8")
@@ -101,8 +169,7 @@ class LabHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        # Intentionally incomplete security headers/cookie attributes for scanner practice.
-        for key, value in (extra_headers or []):
+        for key, value in self.security_headers() + (extra_headers or []):
             self.send_header(key, value)
         self.end_headers()
         self.wfile.write(data)
@@ -111,116 +178,126 @@ class LabHandler(BaseHTTPRequestHandler):
         self.send_body(page(title, body), status, extra_headers=extra_headers)
 
     def redirect(self, location, extra_headers=None):
-        self.send_response(302)
+        self.send_response(303)
         self.send_header("Location", location)
         self.send_header("Cache-Control", "no-store")
-        for key, value in (extra_headers or []):
+        for key, value in self.security_headers() + (extra_headers or []):
             self.send_header(key, value)
         self.end_headers()
+
+    def set_cookie(self, token):
+        return ("Set-Cookie", "sid=" + token + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" + str(SESSION_TTL))
+
+    def clear_cookie(self):
+        return ("Set-Cookie", "sid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+
+    def get_session(self, create=False):
+        jar = SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie", ""))
+            morsel = jar.get("sid")
+            token = morsel.value if morsel else ""
+        except Exception:
+            token = ""
+        session = SESSIONS.get(token)
+        if session and session["expires"] > time.time():
+            session["expires"] = time.time() + SESSION_TTL
+            return token, session, False
+        if session:
+            SESSIONS.pop(token, None)
+        if not create:
+            return "", None, False
+        token = secrets.token_urlsafe(32)
+        session = {"user": None, "csrf": secrets.token_urlsafe(24), "expires": time.time() + SESSION_TTL}
+        SESSIONS[token] = session
+        return token, session, True
+
+    def current_user(self):
+        _, session, _ = self.get_session(False)
+        return session["user"] if session else None
+
+    def require_csrf(self, session, form):
+        supplied = form.get("csrf", [""])[0]
+        return bool(session and secrets.compare_digest(supplied, session["csrf"]))
 
     def form_data(self):
         length = min(int(self.headers.get("Content-Length", "0") or "0"), 16000)
         raw = self.rfile.read(length).decode("utf-8", "replace")
         return parse_qs(raw, keep_blank_values=True)
 
-    def current_user(self):
-        jar = SimpleCookie()
-        try:
-            jar.load(self.headers.get("Cookie", ""))
-            morsel = jar.get("sid")
-            token = morsel.value if morsel else ""
-            return SESSIONS.get(token)
-        except Exception:
-            return None
+    def csrf_field(self, session):
+        return '<input type="hidden" name="csrf" value="' + html.escape(session["csrf"], quote=True) + '">'
+
+    def fail_page(self, title, message, status=400):
+        return self.send_page(title, '<h1>' + html.escape(title) + '</h1><p>' + html.escape(message) + '</p><p><a href="/">Home</a></p>', status)
 
     def do_GET(self):
         parsed = urlparse(self.path)
         q = parse_qs(parsed.query, keep_blank_values=True)
         path = parsed.path
+        user = self.current_user()
 
         if path == "/":
-            user = self.current_user()
-            auth = ('<a href="/dashboard">Dashboard</a><a href="/logout">Logout (' +
-                    html.escape(user["username"]) + ')</a>') if user else '<a href="/login">Login</a><a href="/register">Register</a>'
             body = ('<div class="top"><div><small>PERSONAL WEB SECURITY RANGE</small>'
-                    '<h1>KALI TEST HAMLE PRO</h1><p>A full website-style target hosted on your Windows 10 machine and tested from Kali.</p></div>'
-                    '<span class="tag">PRIVATE LAB ONLY</span></div>'
-                    '<div class="notice"><b>Lab boundary:</b> synthetic accounts and records only. Run on VMware Host-only (VMnet1), never publish this vulnerable app or expose it to the public internet.</div>'
-                    '<nav><a href="/">Home</a><a href="/products">Products</a><a href="/search">Search</a>'
-                    '<a href="/comments">Community</a><a href="/profile?id=2">Profile demo</a>' + auth + '</nav>'
-                    '<h2>Training modules</h2><div class="grid">' +
-                    card("01 · Authentication", "Registration, login, logout, session cookies and role-based pages.", "/login") +
-                    card("02 · Member dashboard", "A logged-in user area with a simulated account page.", "/dashboard") +
-                    card("03 · Admin console", "A role-restricted admin area containing fictional lab-only data.", "/admin") +
-                    card("04 · Product search", "A local SQLite-backed search feature.", "/search") +
-                    card("05 · Community comments", "A message board with synthetic records.", "/comments") +
-                    card("06 · Notes API", "A JSON endpoint for access-control testing.", "/api/notes?id=1") +
-                    card("07 · Message preview", "A reflected input preview page.", "/echo") +
-                    card("08 · DOM playground", "A browser-side rendering exercise.", "/dom") +
-                    '</div><h2>Demo accounts</h2><div class="panel"><p><b>Admin:</b> admin / lab-admin-pass-123</p>'
-                    '<p><b>Member:</b> sara / sara-demo-pass</p><p><b>Guest:</b> guest / guest-demo-pass</p>'
-                    '<small>These credentials are fictional and exist only in this lab database.</small></div>')
+                    '<h1>KALI TEST HAMLE PRO</h1><p>A full website-style target hosted on Windows 10 and assessed from Kali Linux.</p></div>'
+                    '<span class="tag">PRIVATE VMNET1 LAB</span></div>'
+                    '<div class="notice"><b>Authorized training target:</b> fictional data only. Keep the vulnerable server on VMware Host-only. Never publish or expose it to the public internet.</div>' +
+                    nav(user) + '<h2>Website</h2><div class="grid">' +
+                    '<article class="card"><h3>Member area</h3><p>Register, sign in, manage a profile and use the dashboard.</p><a class="btn" href="/register">Create account</a></article>' +
+                    '<article class="card"><h3>Product catalogue</h3><p>Browse fictional products and use the search feature.</p><a class="btn" href="/products">Browse products</a></article>' +
+                    '<article class="card"><h3>Community</h3><p>Read and write training messages.</p><a class="btn" href="/community">Open community</a></article>' +
+                    '<article class="card"><h3>Admin area</h3><p>A separate role-protected management panel.</p><a class="btn" href="/login">Administrator sign-in</a></article>' +
+                    '</div><h2>Lab rules</h2><div class="panel"><p>Use your own Kali VM and this Windows 10 target only. The site has one deliberately planted, subtle access-control flaw. Other application controls are intended to behave securely.</p><p class="muted">Server status: online · data: fictional · scope: private VMnet1</p></div>')
             return self.send_body(page("Home", body))
 
         if path == "/health":
-            return self.send_body(json.dumps({"app":"Kali Test Hamle Pro","status":"up","mode":"training"}, indent=2),
+            return self.send_body(json.dumps({"app":"Kali Test Hamle Pro","status":"up","environment":"private-lab"}, indent=2),
                                   content_type="application/json; charset=utf-8")
 
-        if path == "/robots.txt":
-            return self.send_body("User-agent: *\nDisallow: /admin\nDisallow: /api/\n",
-                                  content_type="text/plain; charset=utf-8")
-
-        if path == "/login":
-            body = ('<a href="/">← Home</a><h1>Member login</h1><p>Sign in to your training account.</p>'
-                    '<form method="post" action="/login"><label>Username</label><input name="username" autocomplete="off" required>'
-                    '<label>Password</label><input name="password" type="password" required>'
-                    '<button class="primary">Sign in</button></form><p>No account? <a href="/register">Register here</a>.</p>')
-            return self.send_page("Login", body)
-
-        if path == "/register":
-            body = ('<a href="/">← Home</a><h1>Create account</h1><form method="post" action="/register">'
+        if path == "/login" or path == "/register":
+            token, session, new = self.get_session(True)
+            cookie = [self.set_cookie(token)] if new else None
+            if path == "/login":
+                body = ('<a href="/">← Home</a><h1>Member login</h1><form method="post" action="/login">' +
+                        self.csrf_field(session) +
+                        '<label>Username</label><input name="username" autocomplete="username" required maxlength="32">'
+                        '<label>Password</label><input name="password" type="password" autocomplete="current-password" required>'
+                        '<button class="primary">Sign in</button></form><p>No account? <a href="/register">Register here</a>.</p>')
+                return self.send_page("Login", body, extra_headers=cookie)
+            body = ('<a href="/">← Home</a><h1>Create account</h1><form method="post" action="/register">' +
+                    self.csrf_field(session) +
                     '<label>Username</label><input name="username" minlength="3" maxlength="32" required>'
-                    '<label>Email</label><input name="email" type="email" required>'
-                    '<label>Password</label><input name="password" type="password" minlength="4" required>'
-                    '<button class="primary">Create lab account</button></form>')
-            return self.send_page("Register", body)
-
-        if path == "/logout":
-            jar = SimpleCookie()
-            try:
-                jar.load(self.headers.get("Cookie", ""))
-                morsel = jar.get("sid")
-                if morsel:
-                    SESSIONS.pop(morsel.value, None)
-            except Exception:
-                pass
-            return self.redirect("/", [("Set-Cookie", "sid=; Path=/; Max-Age=0")])
+                    '<label>Email</label><input name="email" type="email" maxlength="120" required>'
+                    '<label>Password</label><input name="password" type="password" minlength="12" required>'
+                    '<button class="primary">Create account</button></form>')
+            return self.send_page("Register", body, extra_headers=cookie)
 
         if path == "/dashboard":
-            user = self.current_user()
             if not user:
                 return self.redirect("/login")
-            body = ('<a href="/">← Home</a><h1>Member dashboard</h1><div class="panel">'
-                    '<p>Signed in as <b>' + html.escape(user["username"]) + '</b></p>'
-                    '<p>Role: <b>' + html.escape(user["role"]) + '</b></p>'
-                    '<p>Email: <b>' + html.escape(user.get("email", "")) + '</b></p></div>'
-                    '<h2>Account actions</h2><form method="post" action="/account/email">'
-                    '<label>Change email (CSRF training route)</label><input name="email" type="email" required>'
-                    '<button>Update email</button></form><p><a href="/profile?id=' + str(user["id"]) +
-                    '">View profile</a> · <a href="/logout">Logout</a></p>')
+            _, session, _ = self.get_session(False)
+            body = (nav(user) + '<h1>Member dashboard</h1><div class="panel"><p>Signed in as <b>' +
+                    html.escape(user["username"]) + '</b></p><p>Role: <b>' + html.escape(user["role"]) +
+                    '</b></p><p>Email: <b>' + html.escape(user["email"]) + '</b></p></div>'
+                    '<h2>Account settings</h2><form method="post" action="/account/email">' +
+                    self.csrf_field(session) +
+                    '<label>Update email</label><input name="email" type="email" maxlength="120" required>'
+                    '<button>Save email</button></form>')
             return self.send_page("Dashboard", body)
 
         if path == "/admin":
-            user = self.current_user()
             if not user:
                 return self.redirect("/login")
             if user["role"] != "admin":
-                return self.send_page("Forbidden", '<h1>403 · Admin role required</h1><p><a href="/dashboard">Back to dashboard</a></p>', 403)
-            body = ('<a href="/dashboard">← Dashboard</a><h1>Admin console</h1>'
-                    '<div class="notice">Training-only admin area. All records and flags are synthetic.</div>'
-                    '<div class="panel"><h2>Admin lab record</h2><p>FLAG{admin_console_access}</p>'
-                    '<p>Demo user count: 3</p><p>Environment: isolated training application</p></div>')
+                return self.fail_page("Forbidden", "Administrator role required.", 403)
+            body = nav(user) + '<h1>Admin console</h1><div class="panel"><h2>Training administration</h2><p>System status: operational</p><p>Registered members are synthetic lab records.</p><p class="good">Administrator authentication confirmed.</p></div>'
             return self.send_page("Admin console", body)
+
+        if path == "/profile":
+            if not user:
+                return self.redirect("/login")
+            body = nav(user) + '<h1>My profile</h1><div class="panel"><p>Username: <b>' + html.escape(user["username"]) + '</b></p><p>Email: <b>' + html.escape(user["email"]) + '</b></p><p>Role: <b>' + html.escape(user["role"]) + '</b></p></div>'
+            return self.send_page("My profile", body)
 
         if path == "/products":
             with db_connect() as db:
@@ -228,156 +305,136 @@ class LabHandler(BaseHTTPRequestHandler):
             rendered = "".join('<div class="result"><b>' + html.escape(row["name"]) + '</b><p>' +
                                html.escape(row["description"]) + '</p><small>USD ' + format(row["price"], ".2f") +
                                '</small></div>' for row in rows)
-            return self.send_page("Products", '<a href="/">← Home</a><h1>Product catalogue</h1>' + rendered)
+            return self.send_page("Products", nav(user) + '<h1>Product catalogue</h1>' + rendered)
 
         if path == "/search":
-            term = q.get("q", [""])[0]
-            # INTENTIONALLY VULNERABLE: query concatenates the submitted search term.
-            sql = "SELECT id,name,description,price FROM products WHERE name LIKE '%" + term + "%'"
-            try:
-                with db_connect() as db:
-                    rows = db.execute(sql).fetchall()
-                rendered = "".join('<div class="result"><b>' + html.escape(row["name"]) + '</b> — ' +
-                                   html.escape(row["description"]) + ' <small>USD ' +
-                                   format(row["price"], ".2f") + '</small></div>' for row in rows)
-                if not rendered:
-                    rendered = "<p>No products found.</p>"
-                body = ('<a href="/">← Home</a><h1>Product search</h1><form method="get">'
-                        '<label>Search term</label><input name="q" value="' + html.escape(term, quote=True) +
-                        '"><button>Search</button></form>' + rendered)
-                return self.send_page("Search", body)
-            except sqlite3.Error as exc:
-                return self.send_page("Database response", '<a href="/">← Home</a><h1>Database response</h1><pre>' +
-                                      html.escape(str(exc)) + '</pre>', 400)
-
-        if path == "/echo":
-            message = q.get("message", [""])[0]
-            # INTENTIONALLY VULNERABLE: raw reflected content is inserted as HTML.
-            body = ('<a href="/">← Home</a><h1>Message preview</h1><form method="get">'
-                    '<label>Preview text</label><input name="message" value="' + html.escape(message, quote=True) +
-                    '"><button>Preview</button></form><div class="result"><b>Preview:</b><div>' +
-                    message + '</div></div>')
-            return self.send_page("Message preview", body)
-
-        if path == "/dom":
-            body = """<a href="/">← Home</a><h1>DOM playground</h1>
-<p>This route reads the browser URL fragment and renders it into the preview.</p>
-<div class="result" id="preview">Nothing in the fragment yet.</div>
-<script>
-const fragment = decodeURIComponent(location.hash.slice(1));
-if (fragment) {
-  // INTENTIONALLY VULNERABLE: fragment is interpreted as HTML.
-  document.getElementById('preview').innerHTML = fragment;
-}
-</script>"""
-            return self.send_page("DOM playground", body)
-
-        if path == "/comments":
+            term = q.get("q", [""])[0][:100]
             with db_connect() as db:
-                rows = db.execute("SELECT username,body,created_at FROM comments ORDER BY id DESC").fetchall()
-            # INTENTIONALLY VULNERABLE: stored comment body is rendered without output encoding.
-            rendered = "".join('<div class="result"><b>' + html.escape(row["username"]) +
-                               '</b><small> · ' + html.escape(row["created_at"]) +
-                               '</small><div>' + row["body"] + '</div></div>' for row in rows)
-            user = self.current_user()
-            name_value = html.escape(user["username"], quote=True) if user else "Guest"
-            body = ('<a href="/">← Home</a><h1>Community board</h1>'
-                    '<form method="post" action="/comments"><label>Display name</label><input name="username" value="' +
-                    name_value + '"><label>Message</label><textarea name="body" rows="3" required></textarea>'
-                    '<button class="primary">Post message</button></form>' + rendered)
-            return self.send_page("Community board", body)
+                rows = db.execute("SELECT id,name,description,price FROM products WHERE name LIKE ? ORDER BY id",
+                                  ("%" + term + "%",)).fetchall()
+            rendered = "".join('<div class="result"><b>' + html.escape(row["name"]) + '</b> — ' +
+                               html.escape(row["description"]) + ' <small>USD ' +
+                               format(row["price"], ".2f") + '</small></div>' for row in rows)
+            body = nav(user) + '<h1>Product search</h1><form method="get"><label>Search products</label><input name="q" value="' + html.escape(term, quote=True) + '"><button>Search</button></form>' + (rendered or '<p>No products found.</p>')
+            return self.send_page("Search", body)
 
-        if path == "/profile":
-            ident = q.get("id", ["1"])[0]
-            # INTENTIONALLY VULNERABLE: no caller or ownership check.
+        if path == "/community":
             with db_connect() as db:
-                row = db.execute("SELECT id,username,role,email FROM users WHERE id=?", (ident,)).fetchone()
+                rows = db.execute("SELECT username,body,created_at FROM comments ORDER BY id DESC LIMIT 50").fetchall()
+            rendered = "".join('<div class="result"><b>' + html.escape(row["username"]) + '</b><small> · ' +
+                               html.escape(row["created_at"]) + '</small><p>' +
+                               html.escape(row["body"]) + '</p></div>' for row in rows)
+            token, session, new = self.get_session(True)
+            cookie = [self.set_cookie(token)] if new else None
+            name = html.escape(user["username"], quote=True) if user else "Guest"
+            body = nav(user) + '<h1>Community board</h1><form method="post" action="/community">' + self.csrf_field(session) + '<label>Display name</label><input name="username" maxlength="32" value="' + name + '"><label>Message</label><textarea name="body" rows="3" maxlength="500" required></textarea><button class="primary">Post message</button></form>' + rendered
+            return self.send_page("Community", body, extra_headers=cookie)
+
+        if path == "/robots.txt":
+            return self.send_body("User-agent: *\nDisallow:\n", content_type="text/plain; charset=utf-8")
+
+        # The single intentionally planted flaw is an object-ownership check omitted
+        # on one authenticated API resource. It is intentionally not linked in the UI.
+        match = re.fullmatch(r"/api/v1/members/([0-9]+)/memo", path)
+        if match:
+            if not user:
+                return self.send_body(json.dumps({"error":"authentication_required"}), 401,
+                                      "application/json; charset=utf-8")
+            target_id = int(match.group(1))
+            # INTENTIONAL LAB FLAW: missing check that target_id equals user["id"].
+            with db_connect() as db:
+                row = db.execute("SELECT title,body FROM private_notes WHERE owner_id=? LIMIT 1",
+                                 (target_id,)).fetchone()
             if not row:
-                return self.send_page("Profile", '<a href="/">← Home</a><h1>Profile not found</h1>', 404)
-            body = ('<a href="/">← Home</a><h1>User profile</h1><div class="result"><p>ID: <b>' +
-                    str(row["id"]) + '</b></p><p>Username: <b>' + html.escape(row["username"]) +
-                    '</b></p><p>Role: <b>' + html.escape(row["role"]) + '</b></p><p>Email: <b>' +
-                    html.escape(row["email"] or "") + '</b></p></div>')
-            return self.send_page("User profile", body)
-
-        if path == "/api/notes":
-            ident = q.get("id", ["1"])[0]
-            # INTENTIONALLY VULNERABLE: note is returned without authorization.
-            with db_connect() as db:
-                row = db.execute("SELECT id,owner_id,title,body FROM notes WHERE id=?", (ident,)).fetchone()
-            if not row:
-                return self.send_body(json.dumps({"error":"note not found"}), 404, "application/json; charset=utf-8")
-            return self.send_body(json.dumps(dict(row), ensure_ascii=False, indent=2),
+                return self.send_body(json.dumps({"error":"not_found"}), 404,
+                                      "application/json; charset=utf-8")
+            return self.send_body(json.dumps({"title":row["title"],"memo":row["body"]}, indent=2),
                                   content_type="application/json; charset=utf-8")
 
-        return self.send_page("Not found", '<a href="/">← Home</a><h1>404 · Route not found</h1>', 404)
+        return self.fail_page("Not found", "Route not found.", 404)
 
     def do_POST(self):
         path = urlparse(self.path).path
         form = self.form_data()
+        token, session, created = self.get_session(False)
+
+        if path in ("/register", "/login", "/community", "/account/email", "/logout"):
+            if not session or not self.require_csrf(session, form):
+                return self.fail_page("Request rejected", "The form token is missing or invalid. Reload the page and try again.", 403)
 
         if path == "/register":
             username = form.get("username", [""])[0].strip()
             email = form.get("email", [""])[0].strip()
             password = form.get("password", [""])[0]
-            if len(username) < 3 or len(username) > 32 or len(password) < 4:
-                return self.send_page("Registration error", '<h1>Invalid registration details</h1>', 400)
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", username):
+                return self.fail_page("Registration error", "Use 3–32 letters, numbers, dot, underscore or hyphen.", 400)
+            if len(password) < 12 or len(password) > 128 or "@" not in email or len(email) > 120:
+                return self.fail_page("Registration error", "Use a 12-character password and a valid email address.", 400)
             try:
                 with db_connect() as db:
-                    db.execute("INSERT INTO users(username,password,role,email) VALUES(?,?,?,?)",
-                               (username, password, "user", email))
+                    cur = db.execute("INSERT INTO users(username,password_hash,role,email) VALUES(?,?,?,?)",
+                                     (username, hash_password(password), "user", email))
+                    user_id = cur.lastrowid
+                    db.execute("INSERT INTO private_notes(owner_id,title,body) VALUES(?,?,?)",
+                               (user_id, "Private member memo", "This is a fictional private note for the lab account."))
                 return self.redirect("/login")
             except sqlite3.IntegrityError:
-                return self.send_page("Registration error", '<h1>Username already exists</h1><p><a href="/register">Try again</a></p>', 409)
+                return self.fail_page("Registration error", "That username is already registered.", 409)
 
         if path == "/login":
-            username = form.get("username", [""])[0]
-            password = form.get("password", [""])[0]
-            # INTENTIONALLY VULNERABLE: credentials are interpolated into SQL.
-            sql = "SELECT id,username,role,email FROM users WHERE username='" + username + "' AND password='" + password + "'"
-            try:
-                with db_connect() as db:
-                    row = db.execute(sql).fetchone()
-                if not row:
-                    return self.send_page("Login rejected", '<a href="/">← Home</a><h1>Login rejected</h1><p>Credentials not accepted.</p>', 401)
-                token = secrets.token_hex(12)
-                user = {"id": row["id"], "username": row["username"], "role": row["role"], "email": row["email"] or ""}
-                SESSIONS[token] = user
-                # INTENTIONALLY WEAK COOKIE: missing HttpOnly, SameSite and Secure attributes.
-                cookie = "sid=" + token + "; Path=/"
-                body = ('<a href="/">← Home</a><h1 class="good">Login accepted</h1><div class="panel">'
-                        '<p>Welcome, <b>' + html.escape(user["username"]) + '</b>.</p><p>Role: <b>' +
-                        html.escape(user["role"]) + '</b>.</p><p><a class="btn primary" href="/dashboard">Open dashboard</a></p>'
-                        '<small>Training login creates an in-memory lab session. No real account or external service is involved.</small></div>')
-                return self.send_page("Login result", body, extra_headers=[("Set-Cookie", cookie)])
-            except sqlite3.Error as exc:
-                return self.send_page("Database response", '<h1>Database response</h1><pre>' +
-                                      html.escape(str(exc)) + '</pre>', 400)
-
-        if path == "/comments":
-            username = form.get("username", ["Guest"])[0][:40]
-            body_text = form.get("body", [""])[0][:1000]
-            if not body_text.strip():
-                return self.send_page("Comment error", '<h1>Message cannot be empty</h1>', 400)
+            username = form.get("username", [""])[0][:32]
+            password = form.get("password", [""])[0][:128]
+            ip = self.client_address[0]
+            now = time.time()
+            attempts = [stamp for stamp in LOGIN_FAILURES.get(ip, []) if now - stamp < 300]
+            if len(attempts) >= 8:
+                return self.fail_page("Login temporarily limited", "Too many failed sign-in attempts. Wait five minutes.", 429)
             with db_connect() as db:
-                db.execute("INSERT INTO comments(username,body) VALUES(?,?)", (username, body_text))
-            return self.redirect("/comments")
+                row = db.execute("SELECT id,username,password_hash,role,email FROM users WHERE username=?",
+                                 (username,)).fetchone()
+            if not row or not verify_password(password, row["password_hash"]):
+                attempts.append(now)
+                LOGIN_FAILURES[ip] = attempts
+                return self.fail_page("Login rejected", "Username or password is incorrect.", 401)
+            LOGIN_FAILURES.pop(ip, None)
+            if token:
+                SESSIONS.pop(token, None)
+            new_token = secrets.token_urlsafe(32)
+            new_session = {
+                "user": {"id":row["id"], "username":row["username"], "role":row["role"], "email":row["email"]},
+                "csrf": secrets.token_urlsafe(24),
+                "expires": time.time() + SESSION_TTL
+            }
+            SESSIONS[new_token] = new_session
+            return self.redirect("/dashboard", [self.set_cookie(new_token)])
+
+        if path == "/community":
+            username = form.get("username", ["Guest"])[0][:32]
+            body = form.get("body", [""])[0][:500]
+            if not body.strip():
+                return self.fail_page("Comment error", "Message cannot be empty.", 400)
+            with db_connect() as db:
+                db.execute("INSERT INTO comments(username,body) VALUES(?,?)", (username, body))
+            return self.redirect("/community")
 
         if path == "/account/email":
-            user = self.current_user()
+            user = session["user"] if session else None
             if not user:
                 return self.redirect("/login")
-            new_email = form.get("email", [""])[0][:120]
-            # INTENTIONALLY VULNERABLE: no CSRF token/origin check on this state change.
+            email = form.get("email", [""])[0][:120]
+            if "@" not in email:
+                return self.fail_page("Account update", "Enter a valid email address.", 400)
             with db_connect() as db:
-                db.execute("UPDATE users SET email=? WHERE id=?", (new_email, user["id"]))
-            user["email"] = new_email
+                db.execute("UPDATE users SET email=? WHERE id=?", (email, user["id"]))
+            user["email"] = email
             return self.redirect("/dashboard")
 
-        return self.send_page("Not found", '<h1>404 · Route not found</h1>', 404)
+        if path == "/logout":
+            if token:
+                SESSIONS.pop(token, None)
+            return self.redirect("/", [self.clear_cookie()])
 
-    def do_OPTIONS(self):
-        self.send_body("", 204)
+        return self.fail_page("Not found", "Route not found.", 404)
 
 def main():
     try:
@@ -393,9 +450,9 @@ def main():
     init_db()
     server = ThreadingHTTPServer((HOST, PORT), LabHandler)
     print("=" * 60)
-    print("KALI TEST HAMLE PRO — PRIVATE TRAINING TARGET")
+    print("KALI TEST HAMLE PRO — ONE INTENTIONAL ACCESS-CONTROL FLAW")
     print("Open: http://" + HOST + ":" + str(PORT))
-    print("Use loopback or VMware VMnet1 Host-only only. Stop with Ctrl+C.")
+    print("Private loopback/VMnet1 only. Stop with Ctrl+C.")
     print("=" * 60)
     try:
         server.serve_forever()
