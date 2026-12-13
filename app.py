@@ -378,7 +378,7 @@ class LabHandler(BaseHTTPRequestHandler):
                                (user_id, "Private member memo", "This is a fictional private note for the lab account."))
                 return self.redirect("/login")
             except sqlite3.IntegrityError:
-                return self.fail_page("Registration error", "That username is already registered.", 409)
+                return self.fail_page("Registration error", "Unable to create account with those details.", 400)
 
         if path == "/login":
             username = form.get("username", [""])[0][:32]
