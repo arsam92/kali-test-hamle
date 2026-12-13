@@ -137,9 +137,6 @@ def nav(user=None):
         links += ['<a href="/dashboard">Dashboard</a>', '<a href="/profile">My profile</a>']
         if user["role"] == "admin":
             links.append('<a href="/admin">Admin console</a>')
-        links.append('<form method="post" action="/logout" style="display:inline">'
-                     '<input type="hidden" name="csrf" value="' + html.escape(user["_csrf"], quote=True) +
-                     '"><button>Logout</button></form>')
     else:
         links += ['<a href="/login">Login</a>', '<a href="/register">Register</a>']
     return '<nav>' + ' '.join(links) + '</nav>'
@@ -282,7 +279,9 @@ class LabHandler(BaseHTTPRequestHandler):
                     '<h2>Account settings</h2><form method="post" action="/account/email">' +
                     self.csrf_field(session) +
                     '<label>Update email</label><input name="email" type="email" maxlength="120" required>'
-                    '<button>Save email</button></form>')
+                    '<button>Save email</button></form>'
+                    '<form method="post" action="/logout">' + self.csrf_field(session) +
+                    '<button>Logout</button></form>')
             return self.send_page("Dashboard", body)
 
         if path == "/admin":
