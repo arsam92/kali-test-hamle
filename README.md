@@ -58,7 +58,7 @@ Find the second network adapter assigned to VMnet1. It should have a private IPv
 Open PowerShell as Administrator on Windows. Replace both example IPs with the actual VMnet1 addresses:
 
 ~~~powershell
-New-NetFirewallRule -DisplayName "Kali Test Hamle VMnet1 lab" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5000 -LocalAddress "WINDOWS_VMNET1_IP" -RemoteAddress "KALI_VMNET1_IP" -Profile Private
+New-NetFirewallRule -DisplayName "Kali Test Hamle VMnet1 lab" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5000 -LocalAddress "WINDOWS_VMNET1_IP" -RemoteAddress "KALI_VMNET1_IP" -Profile Any
 ~~~
 
 Do not use Any for RemoteAddress. Do not create a broad inbound rule. This allows only the Kali VMnet1 address to reach the lab.
@@ -103,3 +103,8 @@ Start with passive checks, then do controlled validation. Avoid high-rate scans.
 ## Reset
 
 Stop the server and delete lab.db from the repository folder on Windows. Start the server again; it creates a fresh database and generates a new one-time admin password.
+
+
+## Kali tool-by-tool workflow
+
+See [KALI-PLAYBOOK.md](KALI-PLAYBOOK.md) for a scoped toolchain covering network discovery, web fingerprinting, configuration review, content discovery, proxy analysis and packet inspection.
