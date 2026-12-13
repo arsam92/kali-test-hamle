@@ -3,11 +3,14 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 from pathlib import Path
+import os
+import ipaddress
 import html
 import json
 import sqlite3
 
-HOST, PORT = "127.0.0.1", 5000
+HOST = os.environ.get("LAB_HOST", "127.0.0.1").strip()
+PORT = int(os.environ.get("LAB_PORT", "5000"))
 DB_PATH = Path(__file__).with_name("lab.db")
 
 def db_connect():
@@ -213,12 +216,24 @@ if (fragment) {
                                   html.escape(str(exc)) + '</pre>', 400)
 
 def main():
+    # Bind only to an explicitly selected local/private interface.
+    # Default remains loopback; wildcard/public binds are rejected.
+    try:
+        bind_ip = ipaddress.ip_address(HOST)
+    except ValueError:
+        raise SystemExit("LAB_HOST must be an IP address assigned to this machine.")
+    if bind_ip.is_unspecified or bind_ip.is_multicast or bind_ip.is_link_local:
+        raise SystemExit("Refusing wildcard, multicast, or link-local bind addresses.")
+    if not (bind_ip.is_loopback or bind_ip.is_private):
+        raise SystemExit("Refusing non-private bind address. Use loopback or a private lab interface.")
+    if not (1 <= PORT <= 65535):
+        raise SystemExit("LAB_PORT must be between 1 and 65535.")
     init_db()
     server = HTTPServer((HOST, PORT), LabHandler)
     print("=" * 56)
     print("KALI TEST HAMLE — LOCAL TRAINING LAB")
-    print("Open: http://127.0.0.1:5000")
-    print("Loopback-only. Stop with Ctrl+C.")
+    print(f"Open: http://{HOST}:{PORT}")
+    print("Private/loopback interface only. Stop with Ctrl+C.")
     print("=" * 56)
     try:
         server.serve_forever()
